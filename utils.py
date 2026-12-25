@@ -773,6 +773,8 @@ def wait_document_ready(browser, timeout=8):
 
 
 INBOX_ITEM_XPATHS = [
+    "//*[@data-e2e='dm-new-conversation-item']",
+    "//*[@data-e2e='dm-new-conversation-nickname']",
     "//*[@data-e2e='conversation-item']",
     "//*[@data-e2e='chat-list-item']",
     "//*[contains(@class, 'PInfoNickname')]",
@@ -1078,7 +1080,7 @@ def scroll_chat_list_container(browser, step_pixels=800):
         }
     }
     if (!container) {
-        const items = document.querySelectorAll('[data-e2e="conversation-item"], [data-e2e="chat-list-item"], [class*="PInfoNickname"], [class*="Nickname"]');
+        const items = document.querySelectorAll('[data-e2e="dm-new-conversation-item"], [data-e2e="dm-new-conversation-nickname"], [data-e2e="conversation-item"], [data-e2e="chat-list-item"], [class*="PInfoNickname"], [class*="Nickname"]');
         if (items.length > 0) {
             let p = items[items.length - 1].parentElement;
             while (p && p !== document.body) {
@@ -1113,13 +1115,7 @@ def get_conversation_elements(browser):
     """
     Tìm danh sách các phần tử cuộc trò chuyện hiện có trong DOM hộp thư TikTok.
     """
-    selectors = [
-        "//*[@data-e2e='conversation-item']",
-        "//*[@data-e2e='chat-list-item']",
-        "//*[contains(@class, 'PInfoNickname')]",
-        "//p[contains(@class, 'Nickname')]",
-        "//div[contains(@class, 'Nickname')]"
-    ]
+    selectors = INBOX_ITEM_XPATHS
     for sel in selectors:
         try:
             elems = browser.find_elements(By.XPATH, sel)
@@ -1270,6 +1266,7 @@ def click_conversation_chat_safe(browser, elem):
 
         // Tìm phần tử Nickname / Text để click trực tiếp vào text
         const textSelectors = [
+            '[data-e2e="dm-new-conversation-nickname"]',
             '[class*="PInfoNickname"]',
             'p[class*="Nickname"]',
             'div[class*="Nickname"]',
@@ -1327,6 +1324,8 @@ def find_next_conversation(browser, current_elem=None, current_sig=None):
 
     // 1. Tìm tất cả các phần tử cuộc trò chuyện trong DOM
     const selectors = [
+        '[data-e2e="dm-new-conversation-item"]',
+        '[data-e2e="dm-new-conversation-nickname"]',
         '[data-e2e="conversation-item"]',
         '[data-e2e="chat-list-item"]',
         '[class*="PInfoNickname"]',
@@ -1408,13 +1407,7 @@ def scan_friends(browser, wait, log_cb=print, should_stop=None, account_id=None)
     wait_document_ready(browser, timeout=6)
     wait_for_inbox_ready(browser, timeout=4)
 
-    selectors = [
-        "//*[@data-e2e='conversation-item']",
-        "//*[@data-e2e='chat-list-item']",
-        "//*[contains(@class, 'PInfoNickname')]",
-        "//p[contains(@class, 'Nickname')]",
-        "//div[contains(@class, 'Nickname')]"
-    ]
+    selectors = INBOX_ITEM_XPATHS
     initial_found = False
     for sel in selectors:
         try:
@@ -1734,13 +1727,7 @@ def send_messages_to_selected(browser, wait, message=None, delay_sec=3, log_cb=p
     wait_document_ready(browser, timeout=6)
     wait_for_inbox_ready(browser, timeout=4)
 
-    selectors = [
-        "//*[@data-e2e='conversation-item']",
-        "//*[@data-e2e='chat-list-item']",
-        "//*[contains(@class, 'PInfoNickname')]",
-        "//p[contains(@class, 'Nickname')]",
-        "//div[contains(@class, 'Nickname')]"
-    ]
+    selectors = INBOX_ITEM_XPATHS
     initial_found = False
     for sel in selectors:
         try:
