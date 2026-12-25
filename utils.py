@@ -902,6 +902,9 @@ def extract_chat_details(browser, fallback_nickname=""):
 
     # 1. Tìm Header của khung chat bên phải
     header_selectors = [
+        "//*[@data-e2e='dm-new-chat-nickname']/ancestor::*[@role='link'][1]",
+        "//*[@data-e2e='chat-uniqueid']/ancestor::*[@role='link'][1]",
+        "//*[@data-e2e='top-chat-avatar']/ancestor::*[@role='link'][1]",
         "//*[contains(@class, 'ChatHeader')]",
         "//*[contains(@class, 'chat-header')]",
         "//*[contains(@class, 'HeaderWrapper')]",
@@ -921,8 +924,18 @@ def extract_chat_details(browser, fallback_nickname=""):
         except Exception:
             continue
 
+    # Ưu tiên lấy tên hiển thị từ data-e2e mới của TikTok
+    try:
+        nick_elems = browser.find_elements(By.XPATH, "//*[@data-e2e='dm-new-chat-nickname']")
+        for el in nick_elems:
+            if el.is_displayed() and el.text.strip():
+                info["title"] = el.text.strip()
+                break
+    except Exception:
+        pass
+
     header_text = header.text.strip() if header else ""
-    if header_text:
+    if header_text and info["title"] == fallback_nickname.strip():
         lines = [line.strip() for line in header_text.splitlines() if line.strip()]
         if lines:
             info["title"] = lines[0]
@@ -948,7 +961,19 @@ def extract_chat_details(browser, fallback_nickname=""):
 
     # 3. Trích xuất username người nhận từ Header
     extracted_user = ""
-    if header:
+    # Ưu tiên lấy trực tiếp từ data-e2e='chat-uniqueid' (giao diện dm-new-* mới của TikTok)
+    try:
+        uid_elems = browser.find_elements(By.XPATH, "//*[@data-e2e='chat-uniqueid']")
+        for el in uid_elems:
+            if el.is_displayed():
+                uid_text = el.text.strip().lstrip("@").strip()
+                if uid_text:
+                    extracted_user = uid_text
+                    break
+    except Exception:
+        pass
+
+    if not extracted_user and header:
         try:
             # Ưu tiên thẻ a có href chứa /@ trong Header
             header_links = header.find_elements(By.XPATH, ".//a[contains(@href, '/@')]")
@@ -1095,7 +1120,8 @@ def scroll_chat_list_container(browser, step_pixels=800):
     }
     if (container) {
         const oldTop = container.scrollTop;
-        container.scrollTop = container.scrollHeight;
+        const step = arguments[0] || 800;
+        container.scrollTop = Math.min(container.scrollHeight, oldTop + step);
         const scrolled = container.scrollTop > oldTop;
         const atBottom = (container.scrollTop + container.clientHeight >= container.scrollHeight - 30);
         return { found: true, scrolled: scrolled, at_bottom: atBottom };
