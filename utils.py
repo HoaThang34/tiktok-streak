@@ -428,7 +428,8 @@ def create_account(name="Tài khoản mới", raw_cookies=None):
     default_cfg = {
         "message": "Chào {nickname}, rep chuỗi streak nè {time}!",
         "delay_seconds": 3,
-        "headless": True
+        "headless": True,
+        "cloudflare_dns": False
     }
     with open(get_account_config_path(acc_id), "w", encoding="utf-8") as f:
         json.dump(default_cfg, f, indent=4, ensure_ascii=False)
@@ -493,7 +494,8 @@ def delete_account(account_id: str):
         default_cfg = {
             "message": "Chào {nickname}, rep chuỗi streak nè {time}!",
             "delay_seconds": 3,
-            "headless": True
+            "headless": True,
+            "cloudflare_dns": False
         }
         with open(get_account_config_path(new_id), "w", encoding="utf-8") as f:
             json.dump(default_cfg, f, indent=4, ensure_ascii=False)
@@ -528,7 +530,8 @@ def load_config(account_id: str = None):
     default_config = {
         "message": os.getenv("MESSAGE", "Chào {nickname}, rep chuỗi streak nè {time}!"),
         "delay_seconds": 3,
-        "headless": True
+        "headless": True,
+        "cloudflare_dns": False
     }
 
     config_path = get_account_config_path(account_id) if account_id else LEGACY_CONFIG_FILE
@@ -546,6 +549,10 @@ def load_config(account_id: str = None):
                 default_config.update(data)
         except Exception:
             pass
+
+    # Chuẩn hóa kiểu dữ liệu để tránh so sánh chuỗi "false" bị hiểu là True
+    default_config["cloudflare_dns"] = bool(default_config.get("cloudflare_dns", False))
+    default_config["headless"] = bool(default_config.get("headless", True))
 
     return default_config
 
@@ -667,12 +674,78 @@ def save_friends(friends: list, account_id: str = None):
 # SELENIUM & BROWSER HELPER
 # ----------------------------
 
-def init_browser(headless=True):
+# ----------------------------
+# CƠ CHẾ BẬT/TẮT DNS CLOUDFLARE Ở CẤP TRÌNH DUYỆT
+# ----------------------------
+# Trạng thái mặc định luôn là TẮT. Khi bật, Chrome sẽ được khởi chạy với Secure DNS (DoH) trỏ tới Cloudflare.
+_CLOUDFLARE_DNS_ENABLED = False
+_INBOX_NOT_FOUND_DETECTED = False
+
+
+def get_cloudflare_dns_state():
+    """Trả về trạng thái hiện tại của DNS Cloudflare (True = bật, False = tắt)."""
+    return bool(_CLOUDFLARE_DNS_ENABLED)
+
+
+def set_cloudflare_dns_state(enabled, log_cb=print):
+    """Đặt trạng thái DNS Cloudflare (True = bật, False = tắt). Chỉ ghi log khi trạng thái thay đổi."""
+    global _CLOUDFLARE_DNS_ENABLED
+    enabled = bool(enabled)
+    if enabled == _CLOUDFLARE_DNS_ENABLED:
+        return _CLOUDFLARE_DNS_ENABLED
+    _CLOUDFLARE_DNS_ENABLED = enabled
+    try:
+        log_cb(f"[DNS Cloudflare] Đã {'BẬT' if enabled else 'TẮT'} DNS Cloudflare.")
+    except Exception:
+        pass
+    return _CLOUDFLARE_DNS_ENABLED
+
+
+def toggle_cloudflare_dns(log_cb=print):
+    """Đảo trạng thái DNS Cloudflare: đang bật -> tắt, đang tắt -> bật."""
+    return set_cloudflare_dns_state(not get_cloudflare_dns_state(), log_cb=log_cb)
+
+
+def mark_inbox_scan_started():
+    """Đánh dấu bắt đầu một lượt kiểm tra hộp thư (reset cờ 'không tìm thấy hộp thư')."""
+    global _INBOX_NOT_FOUND_DETECTED
+    _INBOX_NOT_FOUND_DETECTED = False
+
+
+def mark_inbox_not_found():
+    """Đánh dấu rằng lượt kiểm tra hiện tại không tìm thấy hộp thư."""
+    global _INBOX_NOT_FOUND_DETECTED
+    _INBOX_NOT_FOUND_DETECTED = True
+
+
+def consume_inbox_not_found():
+    """Trả về True nếu lượt kiểm tra vừa rồi không tìm thấy hộp thư, sau đó reset cờ."""
+    global _INBOX_NOT_FOUND_DETECTED
+    value = bool(_INBOX_NOT_FOUND_DETECTED)
+    _INBOX_NOT_FOUND_DETECTED = False
+    return value
+
+
+def init_browser(headless=True, use_cloudflare_dns=None):
+    if use_cloudflare_dns is None:
+        use_cloudflare_dns = get_cloudflare_dns_state()
+
     chrome_options = Options()
     chrome_options.add_argument("--disable-notifications")
     chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+    # Luôn tắt first-run để tránh Chrome tự cấu hình lại DNS người dùng
+    chrome_options.add_argument("--no-first-run")
+    chrome_options.add_argument("--no-default-browser-check")
     if headless:
         chrome_options.add_argument("--headless=new")
+
+    # Chỉ bật Cloudflare Secure DNS khi cơ chế này đang được bật
+    if use_cloudflare_dns:
+        chrome_options.add_argument("--enable-features=DnsOverHttps")
+        chrome_options.add_argument("--force-fieldtrials=DnsOverHttps/Enabled")
+        chrome_options.add_argument("--dns-over-https-mode=secure")
+        chrome_options.add_argument("--dns-over-https-templates=https://cloudflare-dns.com/dns-query")
+
     browser = webdriver.Chrome(options=chrome_options)
     wait = WebDriverWait(browser, 20)
     return browser, wait
@@ -685,13 +758,55 @@ def save_cookies(browser, cookie_file="cookies.json"):
     print(f"[OK] Đã lưu {len(cookies)} cookies vào file '{cookie_file}' thành công!")
 
 
+def wait_document_ready(browser, timeout=8):
+    """
+    Chờ DOM sẵn sàng thay vì sleep cố định.
+    Trả về True nếu trang đã tải xong (hoặc timeout nhưng vẫn tiếp tục được), False nếu lỗi.
+    """
+    try:
+        WebDriverWait(browser, timeout, poll_frequency=0.15).until(
+            lambda d: d.execute_script("return document.readyState") in ("interactive", "complete")
+        )
+        return True
+    except Exception:
+        return False
+
+
+INBOX_ITEM_XPATHS = [
+    "//*[@data-e2e='conversation-item']",
+    "//*[@data-e2e='chat-list-item']",
+    "//*[contains(@class, 'PInfoNickname')]",
+    "//p[contains(@class, 'Nickname')]",
+    "//div[contains(@class, 'Nickname')]"
+]
+
+
+def wait_for_inbox_ready(browser, timeout=4, poll_frequency=0.2):
+    """
+    Chờ tối đa `timeout` giây để danh sách cuộc trò chuyện xuất hiện.
+    Trả về WebElement đầu tiên tìm được, hoặc None nếu hết thời gian.
+    Thoát ngay khi có phần tử đầu tiên (nhanh hơn sleep cố định).
+    """
+    deadline = time.time() + max(0, timeout)
+    while time.time() < deadline:
+        for sel in INBOX_ITEM_XPATHS:
+            try:
+                elems = browser.find_elements(By.XPATH, sel)
+                if elems:
+                    return elems[0]
+            except Exception:
+                continue
+        time.sleep(poll_frequency)
+    return None
+
+
 def login_with_cookies(browser, wait, cookie_file="cookies.json", log_cb=print):
     if not os.path.exists(cookie_file):
         raise FileNotFoundError(f"Không tìm thấy file cookies: '{cookie_file}'. Vui lòng đăng nhập trước.")
 
     log_cb("[1/3] Đang mở trang TikTok...")
     browser.get("https://www.tiktok.com")
-    time.sleep(2)
+    wait_document_ready(browser, timeout=8)
 
     log_cb(f"[2/3] Đang nạp cookies...")
     with open(cookie_file, "r", encoding="utf-8") as f:
@@ -723,7 +838,9 @@ def login_with_cookies(browser, wait, cookie_file="cookies.json", log_cb=print):
 
     log_cb("[3/3] Đang chuyển đến hộp thư TikTok để xác thực phiên đăng nhập...")
     browser.get("https://www.tiktok.com/messages?lang=vi")
-    time.sleep(3)
+    # Không sleep cứng: chờ DOM sẵn sàng, thoát ngay khi thấy danh sách cuộc trò chuyện.
+    wait_document_ready(browser, timeout=6)
+    wait_for_inbox_ready(browser, timeout=4)
     log_cb("[OK] Đăng nhập bằng cookies thành công!")
 
 
@@ -1286,8 +1403,10 @@ def scan_friends(browser, wait, log_cb=print, should_stop=None, account_id=None)
     Trả về danh sách bạn bè & nhóm cập nhật.
     """
     log_cb("Đang truy cập hộp thư tin nhắn TikTok...")
+    mark_inbox_scan_started()
     browser.get("https://www.tiktok.com/messages?lang=vi")
-    time.sleep(3)
+    wait_document_ready(browser, timeout=6)
+    wait_for_inbox_ready(browser, timeout=4)
 
     selectors = [
         "//*[@data-e2e='conversation-item']",
@@ -1308,6 +1427,7 @@ def scan_friends(browser, wait, log_cb=print, should_stop=None, account_id=None)
 
     if not initial_found:
         log_cb("[Cảnh báo] Không tìm thấy cuộc trò chuyện nào trong hộp thư.")
+        mark_inbox_not_found()
         return load_friends(account_id)
 
     # Cuộn container danh sách cuộc trò chuyện lên trên cùng (scrollTop = 0)
@@ -1609,8 +1729,10 @@ def send_messages_to_selected(browser, wait, message=None, delay_sec=3, log_cb=p
         return len(replied_ids_today), total_need_count
 
     log_cb("Đang truy cập hộp thư tin nhắn TikTok...")
+    mark_inbox_scan_started()
     browser.get("https://www.tiktok.com/messages?lang=vi")
-    time.sleep(3)
+    wait_document_ready(browser, timeout=6)
+    wait_for_inbox_ready(browser, timeout=4)
 
     selectors = [
         "//*[@data-e2e='conversation-item']",
@@ -1631,6 +1753,7 @@ def send_messages_to_selected(browser, wait, message=None, delay_sec=3, log_cb=p
 
     if not initial_found:
         log_cb("[Cảnh báo] Không tìm thấy cuộc trò chuyện nào trong hộp thư.")
+        mark_inbox_not_found()
         return len(replied_ids_today), total_need_count
 
     # Cuộn container danh sách cuộc trò chuyện lên trên cùng (scrollTop = 0)

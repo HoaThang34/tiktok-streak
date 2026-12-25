@@ -42,7 +42,11 @@ from utils import (
     scan_friends,
     send_messages_to_selected,
     is_friend_replied_today,
-    find_account_by_slug
+    find_account_by_slug,
+    get_cloudflare_dns_state,
+    set_cloudflare_dns_state,
+    toggle_cloudflare_dns,
+    consume_inbox_not_found
 )
 
 # ----------------- BIẾN TOÀN CỤC & NHẬT KÝ -----------------
@@ -52,6 +56,9 @@ CURRENT_TASK = {"name": "", "is_running": False}
 STOP_EVENT = threading.Event()
 TASK_THREAD = None
 ACTIVE_ACCOUNT_ID = "acc_1"
+# Số lần tối đa đảo trạng thái DNS Cloudflare cho mỗi tài khoản khi hộp thư trống (tránh lặp vô hạn)
+DNS_TOGGLE_MAX_RETRIES = 10
+DNS_TOGGLE_PAUSE_SECONDS = 2
 
 
 def add_log(message):
@@ -114,30 +121,76 @@ def task_scan_friends(account_id):
 
     cfg = load_config(account_id)
     is_headless = cfg.get("headless", True)
-    browser = None
+    # Cài đặt DNS Cloudflare: người dùng có thể BẬT/TẮT sẵn trong phần Cài đặt.
+    # Mặc định TẮT. Khi hộp thư trống (nghi bị chặn DNS) -> đảo trạng thái, quay lại tài khoản này quét lại.
+    dns_enabled = bool(cfg.get("cloudflare_dns", False))
+    set_cloudflare_dns_state(dns_enabled)
+    add_log(f"[{acc_name}] DNS Cloudflare khi bắt đầu chạy: {'BẬT' if dns_enabled else 'TẮT'} (theo cài đặt tài khoản).")
+    attempt = 0
+    scanned_ok = False
     try:
-        browser, wait = init_browser(headless=is_headless)
-        login_with_cookies(browser, wait, cookie_file=cookie_file, log_cb=add_log)
+        while True:
+            if STOP_EVENT.is_set():
+                add_log(f"[{acc_name}] Đã hủy quét danh sách bạn bè.")
+                break
 
-        # Cập nhật thời gian đăng nhập lần cuối
-        now_str = time.strftime("%H:%M:%S %d/%m/%Y")
-        update_account(account_id, last_login=now_str)
-
-        # Nhận diện username nếu chưa có
-        if not acc.get("username"):
-            u = extract_logged_in_username(browser)
-            if u:
-                update_account(account_id, username=u)
-                add_log(f"[{acc_name}] Nhận diện username TikTok: @{u}")
-
-        scan_friends(browser, wait, log_cb=add_log, should_stop=lambda: STOP_EVENT.is_set(), account_id=account_id)
-    finally:
-        if browser:
+            attempt += 1
+            browser = None
+            inbox_not_found = False
             try:
-                browser.quit()
-            except Exception:
-                pass
-            add_log(f"[{acc_name}] Đã đóng cửa sổ trình duyệt.")
+                add_log(f"[{acc_name}] [Lần {attempt}] Mở Chrome quét hộp thư (DNS Cloudflare: {'BẬT' if dns_enabled else 'TẮT'})...")
+                browser, wait = init_browser(headless=is_headless, use_cloudflare_dns=dns_enabled)
+                login_with_cookies(browser, wait, cookie_file=cookie_file, log_cb=add_log)
+
+                # Cập nhật thời gian đăng nhập lần cuối
+                now_str = time.strftime("%H:%M:%S %d/%m/%Y")
+                update_account(account_id, last_login=now_str)
+
+                # Nhận diện username nếu chưa có
+                if not acc.get("username"):
+                    u = extract_logged_in_username(browser)
+                    if u:
+                        update_account(account_id, username=u)
+                        add_log(f"[{acc_name}] Nhận diện username TikTok: @{u}")
+
+                scan_friends(browser, wait, log_cb=add_log, should_stop=lambda: STOP_EVENT.is_set(), account_id=account_id)
+                inbox_not_found = consume_inbox_not_found()
+                scanned_ok = not inbox_not_found
+            except Exception as e:
+                add_log(f"[{acc_name}] [Lỗi]: {e}")
+                scanned_ok = False
+            finally:
+                if browser:
+                    try:
+                        browser.quit()
+                    except Exception:
+                        pass
+                    add_log(f"[{acc_name}] Đã đóng cửa sổ trình duyệt.")
+
+            if STOP_EVENT.is_set():
+                break
+
+            if scanned_ok:
+                add_log(f"[{acc_name}] [Thành công] Đã quét được hộp thư ở lần thử {attempt}.")
+                break
+
+            if attempt >= DNS_TOGGLE_MAX_RETRIES:
+                add_log(f"[{acc_name}] [Cảnh báo] Đã đảo DNS Cloudflare {attempt} lần nhưng hộp thư vẫn trống. Tạm dừng quét tài khoản này.")
+                break
+
+            # Hộp thư trống: đảo DNS Cloudflare rồi quét lại tài khoản này.
+            dns_enabled = toggle_cloudflare_dns(log_cb=add_log)
+            add_log(f"[{acc_name}] Hộp thư trống (nghi bị chặn DNS). Đã đảo DNS Cloudflare sang "
+                    f"{'BẬT' if dns_enabled else 'TẮT'}, quay lại quét lại (lần {attempt + 1})...")
+            for _ in range(DNS_TOGGLE_PAUSE_SECONDS):
+                if STOP_EVENT.is_set():
+                    break
+                time.sleep(1)
+    finally:
+        # Sau khi dùng xong luôn trả trạng thái DNS Cloudflare về TẮT.
+        if get_cloudflare_dns_state():
+            add_log(f"[{acc_name}] Trả trạng thái DNS Cloudflare về TẮT sau khi quét xong.")
+        set_cloudflare_dns_state(False, log_cb=add_log)
 
 
 def task_login_and_save_cookies(account_id):
@@ -309,56 +362,124 @@ def task_send_messages_sequential(account_ids=None):
             add_log(f"[{acc_name}] Tiến độ hiện tại: {sent_before}/{selected_before} bạn đã gửi.")
 
             update_account(acc_id, status="Đang chạy...")
-            browser = None
+            sent_count, target_count = sent_before, selected_before
+            # Cài đặt DNS Cloudflare: người dùng có thể BẬT/TẮT sẵn trong phần Cài đặt (mặc định TẮT).
+            # Khi hộp thư trống (nghi bị chặn DNS) -> đảo trạng thái, quay lại chính tài khoản này quét lại và gửi tiếp.
+            dns_enabled = bool(cfg.get("cloudflare_dns", False))
+            set_cloudflare_dns_state(dns_enabled)
+            add_log(f"[{acc_name}] DNS Cloudflare khi bắt đầu chạy: {'BẬT' if dns_enabled else 'TẮT'} (theo cài đặt tài khoản).")
+            attempt = 0
+            consecutive_fail = 0
+            last_sent = sent_before
             try:
-                add_log(f"[{acc_name}] Mở trình duyệt Chrome (Chạy ẩn: {headless})...")
-                browser, wait = init_browser(headless=headless)
+                while True:
+                    if STOP_EVENT.is_set():
+                        update_account(acc_id, status=f"Đã dừng ({sent_count}/{target_count} bạn)")
+                        add_log(f"[{acc_name}] Đã dừng tiến trình theo yêu cầu.")
+                        break
 
-                add_log(f"[{acc_name}] Nạp cookies và xác thực phiên...")
-                login_with_cookies(browser, wait, cookie_file=cookie_file, log_cb=add_log)
+                    attempt += 1
+                    if attempt > 1:
+                        add_log(f"[{acc_name}] [Thử lại lần {attempt}] Quay lại tài khoản này để quét hộp thư và gửi tiếp "
+                                f"(DNS Cloudflare: {'BẬT' if dns_enabled else 'TẮT'})...")
 
-                now_str = time.strftime("%H:%M:%S %d/%m/%Y")
-                update_account(acc_id, last_login=now_str)
+                    browser = None
+                    inbox_not_found = False
+                    attempt_error = None
+                    try:
+                        add_log(f"[{acc_name}] Mở trình duyệt Chrome (Chạy ẩn: {headless}, DNS Cloudflare: {'BẬT' if dns_enabled else 'TẮT'})...")
+                        browser, wait = init_browser(headless=headless, use_cloudflare_dns=dns_enabled)
 
-                if not acc.get("username"):
-                    u = extract_logged_in_username(browser)
-                    if u:
-                        update_account(acc_id, username=u)
-                        add_log(f"[{acc_name}] Nhận diện TikTok: @{u}")
+                        add_log(f"[{acc_name}] Nạp cookies và xác thực phiên...")
+                        login_with_cookies(browser, wait, cookie_file=cookie_file, log_cb=add_log)
 
-                sent_count, target_count = send_messages_to_selected(
-                    browser, wait,
-                    message=msg,
-                    delay_sec=delay,
-                    log_cb=add_log,
-                    should_stop=lambda: STOP_EVENT.is_set(),
-                    account_id=acc_id
-                )
+                        now_str = time.strftime("%H:%M:%S %d/%m/%Y")
+                        update_account(acc_id, last_login=now_str)
 
-                if STOP_EVENT.is_set():
-                    update_account(acc_id, status=f"Đã dừng ({sent_count}/{target_count} bạn)")
-                    add_log(f"[{acc_name}] Đã dừng tiến trình theo yêu cầu.")
-                else:
-                    finish_time = time.strftime("%H:%M:%S %d/%m/%Y")
-                    if sent_count >= target_count:
+                        if not acc.get("username"):
+                            u = extract_logged_in_username(browser)
+                            if u:
+                                update_account(acc_id, username=u)
+                                add_log(f"[{acc_name}] Nhận diện TikTok: @{u}")
+
+                        send_messages_to_selected(
+                            browser, wait,
+                            message=msg,
+                            delay_sec=delay,
+                            log_cb=add_log,
+                            should_stop=lambda: STOP_EVENT.is_set(),
+                            account_id=acc_id
+                        )
+                        inbox_not_found = consume_inbox_not_found()
+                    except Exception as e:
+                        attempt_error = e
+                        add_log(f"[{acc_name}] [Lỗi]: {e}")
+                    finally:
+                        if browser:
+                            add_log(f"[{acc_name}] Đang tắt cửa sổ trình duyệt...")
+                            try:
+                                browser.quit()
+                            except Exception:
+                                pass
+                            add_log(f"[{acc_name}] Đã tắt cửa sổ trình duyệt thành công.")
+
+                    # Cập nhật tiến độ thực tế sau lượt vừa chạy
+                    sent_count, target_count = account_send_progress(acc_id)
+
+                    if STOP_EVENT.is_set():
+                        update_account(acc_id, status=f"Đã dừng ({sent_count}/{target_count} bạn)")
+                        add_log(f"[{acc_name}] Đã dừng tiến trình theo yêu cầu.")
+                        break
+
+                    # Thành công: đã gửi đủ toàn bộ chuỗi cho tài khoản này
+                    if target_count > 0 and sent_count >= target_count:
+                        finish_time = time.strftime("%H:%M:%S %d/%m/%Y")
                         update_account(acc_id, status=f"Hoàn thành ({sent_count}/{target_count} bạn)", last_run=finish_time)
                         add_log(f"[{acc_name}] [Hoàn thành] Đã gửi tin nhắn cho {sent_count}/{target_count} bạn bè!")
                         success_accounts += 1
-                    else:
-                        update_account(acc_id, status=f"Chưa hoàn thành ({sent_count}/{target_count} bạn)", last_run=finish_time)
-                        add_log(f"[{acc_name}] [Chưa hoàn thành] Đã gửi {sent_count}/{target_count} bạn bè, cần chạy lại.")
+                        break
 
-            except Exception as e:
-                add_log(f"[{acc_name}] [Lỗi]: {e}")
-                update_account(acc_id, status=f"Lỗi: {e}")
+                    # Có tiến bộ -> tiếp tục, không tính là thất bại
+                    if sent_count > last_sent:
+                        last_sent = sent_count
+                        consecutive_fail = 0
+
+                    if inbox_not_found:
+                        # Hộp thư trống: đảo DNS Cloudflare rồi quay lại quét/gửi lại chính tài khoản này
+                        consecutive_fail += 1
+                        if consecutive_fail > DNS_TOGGLE_MAX_RETRIES:
+                            add_log(f"[{acc_name}] [Cảnh báo] Đã đảo DNS Cloudflare {consecutive_fail - 1} lần nhưng hộp thư vẫn trống. Tạm dừng tài khoản này.")
+                            update_account(acc_id, status=f"Lỗi: Không mở được hộp thư ({sent_count}/{target_count} bạn)")
+                            break
+                        dns_enabled = toggle_cloudflare_dns(log_cb=add_log)
+                        add_log(f"[{acc_name}] Hộp thư trống (nghi bị chặn DNS). Đã đảo DNS Cloudflare sang "
+                                f"{'BẬT' if dns_enabled else 'TẮT'}, quay lại tài khoản này để quét lại hộp thư...")
+                    else:
+                        # Hộp thư mở được nhưng chưa gửi đủ (hoặc gặp lỗi) -> thử lại lượt nữa
+                        consecutive_fail += 1
+                        if consecutive_fail > DNS_TOGGLE_MAX_RETRIES:
+                            if attempt_error:
+                                update_account(acc_id, status=f"Lỗi: {attempt_error}")
+                            else:
+                                update_account(acc_id, status=f"Chưa hoàn thành ({sent_count}/{target_count} bạn)")
+                            add_log(f"[{acc_name}] [Chưa hoàn thành] Đã thử {attempt} lần nhưng mới gửi {sent_count}/{target_count} bạn. Tạm dừng tài khoản này.")
+                            break
+                        if attempt_error:
+                            add_log(f"[{acc_name}] Gặp lỗi khi gửi. Đảo DNS Cloudflare để thử lại "
+                                    f"(còn {target_count - sent_count} bạn chưa gửi)...")
+                            dns_enabled = toggle_cloudflare_dns(log_cb=add_log)
+                        else:
+                            add_log(f"[{acc_name}] Hộp thư đã mở nhưng còn {target_count - sent_count} bạn chưa gửi. Thử lại...")
+
+                    for _ in range(DNS_TOGGLE_PAUSE_SECONDS):
+                        if STOP_EVENT.is_set():
+                            break
+                        time.sleep(1)
             finally:
-                if browser:
-                    add_log(f"[{acc_name}] Đang tắt cửa sổ trình duyệt...")
-                    try:
-                        browser.quit()
-                    except Exception:
-                        pass
-                    add_log(f"[{acc_name}] Đã tắt cửa sổ trình duyệt thành công.")
+                # Sau khi dùng xong luôn trả trạng thái DNS Cloudflare về TẮT.
+                if get_cloudflare_dns_state():
+                    add_log(f"[{acc_name}] Trả trạng thái DNS Cloudflare về TẮT sau khi xử lý xong tài khoản.")
+                set_cloudflare_dns_state(False, log_cb=add_log)
 
             if STOP_EVENT.is_set():
                 break
@@ -406,7 +527,8 @@ def reset_account_data(account_id=None):
         default_cfg = {
             "message": "Chào {nickname}, rep chuỗi streak nè {time}!",
             "delay_seconds": 3,
-            "headless": True
+            "headless": True,
+            "cloudflare_dns": False
         }
         save_config(default_cfg, account_id)
         update_account(account_id, last_login="Chưa đăng nhập", last_run="Chưa chạy", status="Chưa có cookies")
@@ -757,6 +879,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         cfg["delay_seconds"] = int(data["delay_seconds"])
                     if "headless" in data:
                         cfg["headless"] = bool(data["headless"])
+                    if "cloudflare_dns" in data:
+                        cfg["cloudflare_dns"] = bool(data["cloudflare_dns"])
                     save_config(cfg, a_id)
 
                 root_cfg = load_config()
@@ -766,6 +890,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     root_cfg["delay_seconds"] = int(data["delay_seconds"])
                 if "headless" in data:
                     root_cfg["headless"] = bool(data["headless"])
+                if "cloudflare_dns" in data:
+                    root_cfg["cloudflare_dns"] = bool(data["cloudflare_dns"])
                 save_config(root_cfg)
 
                 add_log(f"Đã cập nhật cài đặt chung cho toàn bộ {len(accounts)} tài khoản.")
@@ -782,6 +908,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 cfg["delay_seconds"] = int(data["delay_seconds"])
             if "headless" in data:
                 cfg["headless"] = bool(data["headless"])
+            if "cloudflare_dns" in data:
+                cfg["cloudflare_dns"] = bool(data["cloudflare_dns"])
             save_config(cfg, acc_id)
             acc = get_account(acc_id)
             acc_name = acc.get("name", "Tài khoản") if acc else "Tài khoản"

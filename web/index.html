@@ -621,6 +621,18 @@
           </div>
         </div>
 
+        <div class="form-row" style="margin-bottom: 16px;">
+          <div style="flex: 1; padding-top: 2px;">
+            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none;">
+              <input type="checkbox" id="cfgCloudflareDns" onchange="markConfigDirtyAndAutoSave()">
+              <span>Bật DNS Cloudflare khi bắt đầu chạy</span>
+            </label>
+            <p style="margin: 4px 0 0 24px; font-size: 11px; color: var(--muted-foreground); line-height: 1.4;">
+              Mặc định tắt. Khi hộp thư trống do bị chặn DNS, tool vẫn tự đảo trạng thái Cloudflare để thử lại.
+            </p>
+          </div>
+        </div>
+
         <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 20px; flex-wrap: wrap; gap: 8px;">
           <div style="display: flex; gap: 8px;">
             <button class="btn btn-outline-danger btn-sm" id="btnDeleteCurrentAccount" title="Xóa tài khoản này khỏi hệ thống" onclick="deleteAccount(activeAccountId, document.getElementById('lblActiveAccountName').textContent)">
@@ -1240,6 +1252,8 @@
       const msg = document.getElementById("cfgMessage").value.trim() || "Streak";
       const delay = parseInt(document.getElementById("cfgDelay").value) || 3;
       const headless = document.getElementById("cfgHeadless").checked;
+      const cloudflareDnsEl = document.getElementById("cfgCloudflareDns");
+      const cloudflare_dns = cloudflareDnsEl ? cloudflareDnsEl.checked : false;
 
       try {
         const res = await fetch("/api/config", {
@@ -1249,7 +1263,8 @@
             account_id: activeAccountId,
             message: msg,
             delay_seconds: delay,
-            headless: headless
+            headless: headless,
+            cloudflare_dns: cloudflare_dns
           })
         });
         const data = await res.json();
@@ -1315,6 +1330,11 @@
           headlessEl.checked = cfg.headless !== false;
         }
 
+        const dnsEl = document.getElementById("cfgCloudflareDns");
+        if (dnsEl && !isConfigDirty) {
+          dnsEl.checked = cfg.cloudflare_dns === true;
+        }
+
         updateMessagePreview();
       } catch (e) {
         console.error("Lỗi tải config:", e);
@@ -1331,6 +1351,8 @@
       const msg = document.getElementById("cfgMessage").value.trim() || "Streak";
       const delay = parseInt(document.getElementById("cfgDelay").value) || 3;
       const headless = document.getElementById("cfgHeadless").checked;
+      const cloudflareDnsEl = document.getElementById("cfgCloudflareDns");
+      const cloudflare_dns = cloudflareDnsEl ? cloudflareDnsEl.checked : false;
 
       try {
         const res = await fetch("/api/config", {
@@ -1340,7 +1362,8 @@
             account_id: activeAccountId,
             message: msg,
             delay_seconds: delay,
-            headless: headless
+            headless: headless,
+            cloudflare_dns: cloudflare_dns
           })
         });
         const data = await res.json();
@@ -1366,6 +1389,8 @@
       const msg = document.getElementById("cfgMessage").value.trim() || "Streak";
       const delay = parseInt(document.getElementById("cfgDelay").value) || 3;
       const headless = document.getElementById("cfgHeadless").checked;
+      const cloudflareDnsEl = document.getElementById("cfgCloudflareDns");
+      const cloudflare_dns = cloudflareDnsEl ? cloudflareDnsEl.checked : false;
 
       try {
         const res = await fetch("/api/config", {
@@ -1375,7 +1400,8 @@
             apply_to_all: true,
             message: msg,
             delay_seconds: delay,
-            headless: headless
+            headless: headless,
+            cloudflare_dns: cloudflare_dns
           })
         });
         const data = await res.json();
